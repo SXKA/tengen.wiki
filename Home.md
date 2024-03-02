@@ -1,6 +1,6 @@
 這是個基於Qt開發的五子棋程式，借鑑許多國際象棋程式的算法，以容易理解的方式撰寫，程式碼分為以下6部分
 
-#### [Algorithm](https://github.com/SXKA/Qt-Gomoku/wiki/Algorithm)
+#### Algorithm
 
 字串匹配演算法，用於計算分數。
 
