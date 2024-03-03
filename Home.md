@@ -47,7 +47,7 @@ QCache<std::string, int> shapeScore = QCache<std::string, int>(1 << 23);
 ```
 ## Game
 
-生成著法並透過**Evaluator**更新著法的分數，便於後續著法排序。在著法生成器中有一個重要參數**r**，用於限制範圍，一般來說**r**至少要是2以上，表示考慮落子位置附近2圈，在落子後將落子位置附近**r**圈的點都加入著法生成器，同時更新落子位置八個方向的4個延伸位置的分數，每個著法存有黑方與白方橫、豎、對角線、反對角線四行的分數，最後將落子位置由著法生成器中移除，悔棋同樣根據歷史紀錄復原。
+生成著法並透過**Evaluator**更新著法的分數，便於後續著法排序。在著法生成器中有一個重要參數**r**，用於限制範圍，一般來說**r**至少要是2以上，也就是考慮落子位置附近2圈，在落子後將落子位置附近**r**圈的點都加入著法生成器，同時更新落子位置八個方向的4個延伸位置的分數，每個著法存有黑方與白方橫、豎、對角線、反對角線四行的分數，最後將落子位置由著法生成器中移除，悔棋同樣根據歷史紀錄復原。
 ```C++
 void MovesGenerator::move(const QPoint &point)
 {
@@ -198,7 +198,7 @@ int TranspositionTable::probe(const unsigned long long &hashKey, const int &alph
 ```C++
 int pvs(int alpha, int beta, int depth) {
     if (depth <= 0) {
-        return evaluate(); // 這裡可以是Quiescence Search，但會花費更多時間
+        return evaluate(); // 這裡可以是Quiescence Search，一般來說會進行VCF搜尋，但會花費更多時間
     }
 
     moves = generate();
@@ -208,7 +208,7 @@ int pvs(int alpha, int beta, int depth) {
     // 完整的搜尋
     score = -pvs(-beta, -alpha, depth - 1);
 
-    undoMove(first move);
+    undoMove();
 
     if (score > alpha) {
         alpha = score;
@@ -226,7 +226,7 @@ int pvs(int alpha, int beta, int depth) {
             // 重新進行完整的搜尋
             score = -pvs(-beta, -alpha, depth - 1);
 
-            undoMove(move);
+            undoMove();
         }
 
         if (score >= beta) {
@@ -258,10 +258,10 @@ int pvs(int alpha, int beta, int depth) {
 ```C++
 // R: Null Move Pruning Depth Reduction, 一般是2或3，也有Adaptive Null Move Pruning這樣的做法。
 
-if (nodeType != PVNode && !inCheck && nullOk) {
+if (nodeType == CutNode && !inCheck && nullOk) {
     doNullMove(); // 交換落子方
 
-    score = -pvs(-beta, -beta + 1, depth - R - 1);
+    score = -pvs(-beta, -beta + 1, depth - R - 1); // 實作中需傳遞nodeType
 
     undoNullMove(); // 復原
 
@@ -270,6 +270,37 @@ if (nodeType != PVNode && !inCheck && nullOk) {
     }
 }
 ```
+#### Multi-Cut
+對當前節點的前M個著法進行較淺的搜尋，如果有C個的著法的搜尋分數大於 $\beta$，則 $\beta-Cutoff$，只要參數設定適當，這會是一個很有效的剪枝方法。
+##### Multi-Cut Pseudocode
+```C++
+/*
+MC_C: Multi-Cut number of cutoffs.
+MC_M: Multi-Cut number of moves.
+MC_R: Multi-Cut depth reduction.
+*/
+if (nodeType == CutNode && depth > MC_R && moves.size() >= MC_M) {
+    c = 0;
+
+    for (int m = 0; m < MC_M; ++m) {
+        doMove(moves[m]);
+
+        score = -pvs(-beta, -alpha, depth - MC_R - 1); // 實作中需傳遞nodeType
+
+        undoMove();
+
+        if (score >= beta) {
+            if (++c >= MC_C) {
+                return beta;
+            }
+        }
+    }
+}
+```
+#### Enhanced Forward Pruning
+前面提到的**Forward Pruning**都是在**Cut-Node**使用，這個方法對**PVS**做出一些修改，使得**Forward Pruning**也可以在**All-Node**使用。詳細可參閱原始論文。
+### Extensions
+對於對手已經有連四棋型且我方沒有直接勝利的著法時，需要延伸這個路線的搜尋，這是必要的，否則搜尋引擎的棋力會相當弱，原因是前面提到的**Horizon effect**。這個延伸方法並不能保證最終局面是quiescence，因為我方還有可能**VCT**或**VCF**，對方還有可能**VCT**，前者最糟就是錯過本來能贏的機會，這還能接受，然而後者就是最不希望出現的情況，想要解決後者必須進行**VCT**搜尋，但**VCT**搜尋相當耗時。
 ## Windows
 
 主介面與遊戲介面的實現，主要負責渲染畫面。使用非同步方式進行搜尋避免主執行緒blocking。
