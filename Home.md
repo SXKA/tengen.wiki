@@ -221,7 +221,7 @@ int pvs(int alpha, int beta, int depth) {
 
         undoMove(move);
         // 確認是否為PV-Node
-        if (score > alpha and score < beta) {
+        if (score > alpha && score < beta) {
             doMove(move);
             // 重新進行完整的搜尋
             score = -pvs(-beta, -alpha, depth - 1);
