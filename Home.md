@@ -4,10 +4,10 @@
 
 ## Algorithm
 
-為了可讀性而放棄了**Bitboard**，運用**Multiple Pattern Matching**計算單行分數，選擇經典的**Aho–Corasick algorithm**，這裡直接使用開源實現。
+為了可讀性而放棄了**Bitboard**，運用**Multiple Pattern Matching**計算單行分數，選擇經典的**Aho–Corasick Algorithm**，這裡直接使用開源實現。
 > https://github.com/cjgdev/aho_corasick
 
-此實現簡單易用，值得注意的是由於**trie**有成員變數是**unique_ptr**，因此沒有**Default copy constructor**跟**Default copy assignment operator**。
+此實現簡單易用，值得注意的是由於**trie**有成員變數是**unique_ptr**，因此沒有**Default Copy Constructor**跟**Default Copy Assignment Operator**。
 
 ## Core
 
@@ -198,7 +198,7 @@ int TranspositionTable::probe(const unsigned long long &hashKey, const int &alph
 ```C++
 int pvs(int alpha, int beta, int depth) {
     if (depth <= 0) {
-        return evaluate(); // 這裡可以是Quiescence search，但會花費更多時間
+        return evaluate(); // 這裡可以是Quiescence Search，但會花費更多時間
     }
 
     moves = generate();
@@ -221,7 +221,7 @@ int pvs(int alpha, int beta, int depth) {
 
         undoMove(move);
         // 確認是否為PV-Node
-        if (score > alpha && score < beta) {
+        if (score > alpha and score < beta) {
             doMove(move);
             // 重新進行完整的搜尋
             score = -pvs(-beta, -alpha, depth - 1);
@@ -246,6 +246,30 @@ int pvs(int alpha, int beta, int depth) {
 如果能夠預先知道分數是否也能夠直接使用**NWS**呢？答案是不行的，**Branch and Bound**的bound必須建立在有已知解的前提下，因此就算已知無禁手規則下黑方必勝，使用勝利分數進行**NWS**只會讓所有路線都產生 $\beta-Cutoff$，並沒辦法得到**PV-Path**。
 ### Forward Pruning
 不像**Alpha-Beta Pruning**是安全的，**Forward Pruning**是有風險的，幸運的是有一些方法可以使風險降低，大多數的**Forward Pruning**是利用前面提到的 $\beta-Cutoff$，這類剪枝一般只用在**Cut-Node**，常見的**Forward Pruning**有**Null Move Pruning**, **Multi-Cut**, **Reverse Futility Pruning**。
+#### Null Move Pruning
+非常有效的一種**Forward Pruning**，讓對手多走一步，並進行較淺的搜尋，如果搜尋到的分數仍然大於 $\beta$ 則表示這條路線對於我方來說具有壓倒性優勢，對手同樣地會避開這條路線，因此繼續搜尋這條路線沒有意義，直接 $\beta-Cutoff$ 即可，注意不能連續使用**Null Move Pruning**。
+
+**Null Move Pruning**不能在以下兩種局面使用
+1. 我方正被將軍，套用在五子棋就是我方目前沒有直接勝利的著法且對方已有連四棋型。
+2. 迫移局面(Zugzwang)，五子棋不會有這種局面，因為五子棋走棋肯定是比不走棋好的。
+
+這個方法似乎很完美，然而進行更淺的搜尋會更容易受**Horizon effect**影響，因此搜尋過程中必須適當地延伸搜尋深度。
+##### Null Move Pruning Pseudocode
+```C++
+// R: Null Move Pruning Depth Reduction, 一般是2或3，也有Adaptive Null Move Pruning這樣的做法。
+
+if (nodeType != PVNode && !inCheck && nullOk) {
+    doNullMove(); // 交換落子方
+
+    score = -pvs(-beta, -beta + 1, depth - R - 1);
+
+    undoNullMove(); // 復原
+
+    if (score >= beta) {
+        return beta;
+    }
+}
+```
 ## Windows
 
 主介面與遊戲介面的實現，主要負責渲染畫面。使用非同步方式進行搜尋避免主執行緒blocking。
