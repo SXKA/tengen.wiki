@@ -94,7 +94,7 @@ void MovesGenerator::move(const QPoint &point)
 
 包含最重要的搜尋演算法以及搜尋所需的同形表，涉及到除了**Windows**之外的所有程式。
 ### Transposition table
-同形表需要將局面hash，並儲存該局面的分數，當搜尋到相同局面時直接回傳紀錄的分數。同形表與**PVS**和**Forwarding Pruning**的交互作用下會導致搜尋的不穩定性，然而它能夠大幅提升搜尋速度，因此這樣的Trade-off是值得的。Hash方法採用**Zobrist hashing**，產生一個亂數代表開始局面，並對黑、白兩方的所有建立亂數表，用於表示黑子、白子落子位置。
+同形表需要將局面hash，並儲存該局面的分數，當搜尋到相同局面時直接回傳紀錄的分數。同形表與**PVS**和**Forward Pruning**的交互作用下會導致搜尋的不穩定性，然而它能夠大幅提升搜尋速度，因此這樣的Trade-off是值得的。Hash方法採用**Zobrist hashing**，產生一個亂數代表開始局面，並對黑、白兩方的所有建立亂數表，用於表示黑子、白子落子位置。
 ```C++
 TranspositionTable::TranspositionTable(const size_t &size)
     : hashTable(QVarLengthArray<std::array<HashEntry, 8>>(size))
@@ -198,7 +198,7 @@ int TranspositionTable::probe(const unsigned long long &hashKey, const int &alph
 ```C++
 int pvs(int alpha, int beta, int depth) {
     if (depth <= 0) {
-        return evaluate();
+        return evaluate(); // 這裡可以是Quiescence search，但會花費更多時間
     }
 
     moves = generate();
@@ -230,7 +230,7 @@ int pvs(int alpha, int beta, int depth) {
         }
 
         if (score >= beta) {
-            return score; // fail-soft beta-cutoff
+            return score; // Fail-Soft Beta-Cutoff.
         }
 
         if (score > alpha) {
@@ -241,9 +241,11 @@ int pvs(int alpha, int beta, int depth) {
    return score;
 }
 ```
-那麼為什麼 **NWS (ZWS)** 能加速搜尋呢？這是因為在**Negative Minmax Algorithm**中的 $\beta-Cutoff$， $\beta$ 代表當前的上界，是我方當前最高的分數，換個角度想也是敵方至少能夠得到的分數，這代表對方有一條著法路線的分數是 $\beta$，這也是**Negative Minmax Algorithm**的思想，當搜尋到的分數大於 $\beta$ 時，表示這個著法路線對我方太有利，對方可以選擇前面提到的著法路線，放棄這條對我方有利的著法路線，透過 $\beta-Cutoff$ 可以剪去不需要的分枝，減少搜尋計算量，而 **NWS (ZWS)** 使用零窗口進行搜尋，能夠增加導致 $\beta-Cutoff$ 的機率，進而加速搜尋。
+那麼為什麼 **NWS (ZWS)** 能加速搜尋呢？這是因為在**Negative Minmax algorithm**中的 $\beta-Cutoff$， $\beta$ 代表當前的上界，是我方當前最高的分數，換個角度想也是敵方至少能夠得到的分數，這代表對方有一條著法路線的分數是 $\beta$，這也是**Negative Minmax Algorithm**的思想，當搜尋到的分數大於 $\beta$ 時，表示這個著法路線對我方太有利，對方可以選擇前面提到的著法路線，放棄這條對我方有利的著法路線，透過 $\beta-Cutoff$ 可以剪去不需要的分枝，減少搜尋計算量，而 **NWS (ZWS)** 使用零窗口進行搜尋，能夠增加導致 $\beta-Cutoff$ 的機率，進而加速搜尋。
 
 如果能夠預先知道分數是否也能夠直接使用**NWS**呢？答案是不行的，**Branch and Bound**的bound必須建立在有已知解的前提下，因此就算已知無禁手規則下黑方必勝，使用勝利分數進行**NWS**只會讓所有路線都產生 $\beta-Cutoff$，並沒辦法得到**PV-Path**。
+### Forward Pruning
+不像**Alpha-Beta Pruning**是安全的，**Forward Pruning**是有風險的，幸運的是有一些方法可以使風險降低，大多數的**Forward Pruning**是利用前面提到的 $\beta-Cutoff$，這類剪枝一般只用在**Cut-Node**，常見的**Forward Pruning**有**Null Move Pruning**, **Multi-Cut**, **Reverse Futility Pruning**。
 ## Windows
 
 主介面與遊戲介面的實現，主要負責渲染畫面。使用非同步方式進行搜尋避免主執行緒blocking。
