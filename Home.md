@@ -37,7 +37,7 @@ const QHash<std::string, Score> shapeScoreTable = {
     {"11111", Five}
 };
 ```
-著法分數由上、下、左、右、左上、左下、右上、右下八個方向的棋型總和而來，每個方向延伸4個位置，即一個方向9個位置，同樣通過AC自動機匹配這9個位置所對應的棋型，著法分數還分為對於黑方與對於白方的分數，兩個分數之和表示該著法對雙方的價值。
+著法分數由上、下、左、右、左上、左下、右上、右下八個方向的棋型總和而來，每個方向延伸4個位置，即橫、豎、對角線、反對角線每一個方向各9(4+1+4)個位置，同樣通過AC自動機匹配這9個位置所對應的棋型，著法分數還分為對於黑方與對於白方的分數，兩個分數之和表示該著法對雙方的價值。
 
 在搜尋過程中會頻繁計算棋型分數且容易計算到同樣的棋型，為了減少重複計算而引入了**QCache**，必須設定一個足夠大的快取，棋型總數為
 $$\sum_{i=9}^{15} 3^i$$
@@ -282,7 +282,7 @@ MC_R: Multi-Cut depth reduction.
 if (nodeType == CutNode && depth > MC_R && moves.size() >= MC_M) {
     c = 0;
 
-    for (int m = 0; m < MC_M; ++m) {
+    for (m = 0; m < MC_M; ++m) {
         doMove(moves[m]);
 
         score = -pvs(-beta, -alpha, depth - MC_R - 1); // 實作中需傳遞nodeType
@@ -315,6 +315,6 @@ future = QtConcurrent::run([ &, this]() {
 ```
 移動游標重新渲染提示框時，不使用update()或reprint()，這兩個函數會重新渲染整個畫面，重複且快速地移動游標將造成非常高的CPU占用率，正確用法如下。
 ```C++
-repaint((last.y() + 1) * 40 - 21, (last.x() + 1) * 40 - 1, 42, 42);
-update((move.y() + 1) * 40 - 21, (move.x() + 1) * 40 - 1, 42, 42);
+repaint(int x, int y, int w, int h);
+update(int x, int y, int w, int h);
 ```
