@@ -196,7 +196,7 @@ int TranspositionTable::probe(const unsigned long long &hashKey, const int &alph
 一種基於**Alpha-Beta Pruning**的搜尋演算法，其假設第一個著法為**PV-Node**，因此該演算法需要**Move ordering**，這裡按照著法生成器給出的著法分數排序，該演算法對第二個之後的著法進行 **Null Window Search (Zero Window Search)** 驗證是否為**PV-Node**，當該著法是**PV-Node**時，重新進行完整的搜尋，在經過**Move ordering**後，一般來說**PV-node**不會是很後面的著法，只有在勢均力敵的情況下才有可能發生，基於棋型的**Evaluation**在雙方皆沒有優勢棋型時就是這樣的情形，然而類似圍棋的外勢，或許某一方已經占據極大優勢，這種處境就會導致搜尋演算法錯誤判斷局勢且搜尋效率較低，但設計出一個**Evaluation**能夠正確地評估這種情況是非常困難的，因此有些引擎會採用**NNUE**作為**Evaluation**。
 #### PVS Pseudocode
 ```C++
-int pvs(int alpha, int beta, int depth) {
+int pvs(alpha, beta, depth) {
     if (depth <= 0) {
         return evaluate(); // 這裡可以是Quiescence Search，一般來說會進行VCF搜尋，但會花費更多時間
     }
