@@ -1,6 +1,6 @@
 # Qt五子棋
 
-這是一個基於Qt開發的五子棋程式，借鑑了一些國際象棋程式的演算法，以容易理解的方式撰寫，程式碼分為以下6部分：**Algorithm**, **Core**, **Evaluation**, **Game**, **Search**, **Windows**。
+這是一個基於Qt開發的五子棋程式，借鑑了一些西洋棋程式的演算法，以容易理解的方式撰寫，程式碼分為以下6部分：**Algorithm**, **Core**, **Evaluation**, **Game**, **Search**, **Windows**。
 
 ## Algorithm
 
