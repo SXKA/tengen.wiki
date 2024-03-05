@@ -241,7 +241,7 @@ int pvs(int alpha, int beta, int depth) {
    return score;
 }
 ```
-那麼為什麼 **NWS (ZWS)** 能加速搜尋呢？這是因為在**Negative Minmax algorithm**中的 $\beta-Cutoff$， $\beta$ 代表當前的上界，是我方當前最高的分數，換個角度想也是敵方至少能夠得到的分數，這代表對方有一條著法路線的分數是 $\beta$，這也是**Negative Minmax Algorithm**的思想，當搜尋到的分數大於 $\beta$ 時，表示這個著法路線對我方太有利，對方可以選擇前面提到的著法路線，放棄這條對我方有利的著法路線，透過 $\beta-Cutoff$ 可以剪去不需要的分枝，減少搜尋計算量，而 **NWS (ZWS)** 使用零窗口進行搜尋，能夠增加導致 $\beta-Cutoff$ 的機率，進而加速搜尋。
+那麼為什麼 **NWS (ZWS)** 能加速搜尋呢？這是因為在**Negative Minmax algorithm**中的 $\beta-Cutoff$， $\beta$ 代表當前的上界，是我方當前最高的分數，換個角度想也是敵方至少能夠得到的分數，這代表對方有一條著法路線的分數是 $\beta$，這也是**Negamax Algorithm**的思想，當搜尋到的分數大於 $\beta$ 時，表示這個著法路線對我方太有利，對方可以選擇前面提到的著法路線，放棄這條對我方有利的著法路線，透過 $\beta-Cutoff$ 可以剪去不需要的分枝，減少搜尋計算量，而 **NWS (ZWS)** 使用零窗口進行搜尋，能夠增加導致 $\beta-Cutoff$ 的機率，進而加速搜尋。
 
 如果能夠預先知道分數是否也能夠直接使用**NWS**呢？答案是不行的，**Branch and Bound**的bound必須建立在有已知解的前提下，因此就算已知無禁手規則下黑方必勝，使用勝利分數進行**NWS**只會讓所有路線都產生 $\beta-Cutoff$，並沒辦法得到**PV-Path**。
 ### Forward Pruning
