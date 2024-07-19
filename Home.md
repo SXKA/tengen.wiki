@@ -21,7 +21,7 @@ enum Score {
     Two = 120,
     Three = 720,
     Four = 720,
-    OpenFours = 4320,
+    OpenFour = 4320,
     Five = 50000,
     Max = 10000000,
     Min = -Max
