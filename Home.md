@@ -306,8 +306,7 @@ $\beta-Cutoff$，並沒辦法得到**PV-Path**。
 ### Forward Pruning
 
 不像**Alpha-Beta Pruning**是安全的，**Forward Pruning**是有風險的，幸運的是有一些方法可以使風險降低，大多數的**Forward
-Pruning**是利用前面提到的 $\beta-Cutoff$，這類剪枝一般只用在**Cut-Node**，常見的**Forward Pruning**有**Null Move Pruning
-**, **Multi-Cut**, **Reverse Futility Pruning**。
+Pruning**是利用前面提到的 $\beta-Cutoff$，這類剪枝一般只用在**Cut-Node**，常見的**Forward Pruning**有**Null Move Pruning**, **Multi-Cut**, **Reverse Futility Pruning**。
 
 #### Null Move Pruning
 
@@ -373,8 +372,7 @@ if (nodeType == CutNode && depth > MC_R && moves.size() >= MC_M) {
 
 #### Enhanced Forward Pruning
 
-前面提到的**Forward Pruning**都是在**Cut-Node**使用，這個方法對**PVS**做出一些修改，使得**Forward Pruning**也可以在*
-*All-Node**使用。詳細可參閱原始論文。
+前面提到的**Forward Pruning**都是在**Cut-Node**使用，這個方法對**PVS**做出一些修改，使得**Forward Pruning**也可以在**All-Node**使用。詳細可參閱原始論文。
 
 ### Extensions
 
