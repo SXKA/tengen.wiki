@@ -1,407 +1,353 @@
-# Qt五子棋
-
-這是一個基於Qt開發的五子棋程式，借鑑一些西洋棋程式的演算法，以容易理解的方式撰寫，程式碼分為以下6部分：**Algorithm**, **Core**, **Evaluation**, **Game**, **Search**, **Windows**。
-
-## Algorithm
-
-為了可讀性而放棄了**Bitboard**，運用**Multiple Pattern Matching**計算單行分數，選擇經典的**Aho–Corasick Algorithm**
-，這裡直接使用開源實現。
-> https://github.com/cjgdev/aho_corasick
-
-此實現簡單易用，值得注意的是由於**trie**有成員變數是**unique_ptr**，因此沒有**Default Copy Constructor**跟**Default Copy
-Assignment Operator**。
-
-## Core
-
-共用的**enum**，例如：棋型分數、棋子顏色、勝負狀態。棋型分數如下，只要保證高分棋型遠大於低分棋型且足夠多的低分棋型能夠媲美高分棋型就可以。
-
-```C++
-enum Score {
-    One = 20,
-    Two = 120,
-    Three = 720,
-    Four = 720,
-    OpenFour = 4320,
-    Five = 50000,
-    Max = 10000000,
-    Min = -Max
-};
+# Tengen
+ 
+Tengen 是五子棋與連珠引擎，以 Rust 撰寫，支援 Piskvork 協定的所有規則（自由、標準、連珠、兩種 Caro、連續對局）。前身是以 Qt/C++ 開發的 Qt-Gomoku，這次重寫把棋盤表示、估值與搜尋全部換成參考頂尖傳統引擎（特別是 [Rapfi](https://github.com/dhbloo/rapfi)）的做法，不使用神經網路。
+ 
+程式分成以下幾個部分：
+ 
+| 目錄 | 內容 |
+| --- | --- |
+| `crates/engine` | 棋盤、棋型表、估值、著法生成、搜尋、同形表 |
+| `crates/piskvork` | `pbrain-tengen`，Gomocup（Piskvork）協定介面 |
+| `crates/arena` | `tengen-arena` 對戰與 SPRT 檢定、`tengen-tune` 自我對弈與估值調參、`tengen-spsa` 搜尋參數調參 |
+| `crates/wasm` | 編譯成 WebAssembly 的版本，提供純 C ABI 給網頁呼叫 |
+| `web` | React 網頁，引擎跑在 Web Worker 裡 |
+ 
+引擎本體沒有任何外部相依套件，所以能直接編譯成 WebAssembly。
+ 
+## 棋盤表示
+ 
+### 座標
+ 
+格子以 `Pos(y * 32 + x)` 表示。列寬取 32 而不是棋盤大小，座標拆解只要位移與遮罩，而且沿任何方向走一步時，走出棋盤一定會落在 `x >= size` 的空欄、最後一列之後或負的索引，不必另外檢查繞回。
+ 
+### 位元棋盤
+ 
+每種顏色、每個方向、每一條線各用一個 `u32` 記錄棋子。線上位置 `p` 對應第 `p + 5` 個位元，兩端各留 5 個位元的邊界：
+ 
+| 方向 | 線編號 | 線上位置 |
+| --- | --- | --- |
+| 0 橫 | `y` | `x` |
+| 1 直 | `x` | `y` |
+| 2 斜（右下） | `x - y + N - 1` | `y` |
+| 3 反斜（右上） | `x + y` | `x` |
+ 
+棋盤外的位置另外記在每條線的 `edges` 遮罩裡；連續對局裡不屬於任何一方的子記在 `walls` 遮罩，兩者對雙方都視為擋住。任一格在某方向上以它為中心的窗口就是
+ 
+```rust
+let own = lines[color][dir][line] >> at;
+let blocked = (lines[opponent][dir][line] | walls[dir][line] | edges[dir][line]) >> at;
 ```
-
-## Evaluation
-
-負責估計局面及著法的分數，透過字串匹配演算法實現。局面分數為橫15行；豎15行；對角線21行；反對角線21行的總和，每一行分數則為AC自動機匹配到的棋型分數總和，棋型分數表如下，'0'
-代表空位，'1'代表我方棋子。每下一子就更新一次局面分數，只要更新該子對應的那4行就可以了，有些位置對角線或反對角線是沒有分數的，因為不能形成五子，計算分數是沒有意義的，另外如果悔棋只需要根據歷史紀錄復原分數即可。
-
-```C++
-const QHash<std::string, Score> shapeScoreTable = {
-    {"00100", One},
-    {"01010", Two}, {"00110", Two}, {"01100", Two},
-    {"01110", Three}, {"010110", Three}, {"011010", Three},
-    {"11110", Four}, {"01111", Four}, {"10111", Four}, {"11011", Four}, {"11101", Four},
-    {"011110", OpenFours},
-    {"11111", Five}
-};
-```
-
-著法分數由上、下、左、右、左上、左下、右上、右下八個方向的棋型總和而來，每個方向延伸4個位置，即橫、豎、對角線、反對角線每一個方向各9(
-4+1+4)個位置，同樣通過AC自動機匹配這9個位置所對應的棋型，著法分數還分為對於黑方與對於白方的分數，兩個分數之和表示該著法對雙方的價值。
-
-在搜尋過程中會頻繁計算棋型分數且容易計算到同樣的棋型，為了減少重複計算而引入了**QCache**，必須設定一個足夠大的快取，棋型總數為
-$$\sum_{i=9}^{15} 3^i$$
-實際上會再扣除不可能達到的棋型，例如十個以上連續同色的棋型，並且某些棋型在對奕中也幾乎不可能出現，像是同一行出現兩個活四，因此不需要如此龐大的快取，這裡的設定為
-$2^{23}$。
-
-```C++
-QCache<std::string, int> shapeScore = QCache<std::string, int>(1 << 23);
-```
-
-## Game
-
-生成著法並透過**Evaluator**更新著法的分數，便於後續著法排序。在著法生成器中有一個重要參數**r**，用於限制範圍，一般來說**r**
-至少要是2，也就是考慮落子位置附近2圈，在落子後將落子位置附近**r**
-圈的點都加入著法生成器，同時更新落子位置八個方向的4個延伸位置的分數，每個著法存有黑方與白方橫、豎、對角線、反對角線四行的分數，最後將落子位置由著法生成器中移除，悔棋同樣根據歷史紀錄復原。
-
-```C++
-void MovesGenerator::move(const QPoint &point)
-{
-    history.push(moves);
-    // 加入落子位置附近r圈的點
-    for (int i = -3; i <= 3; ++i) {
-        for (int j = -3; j <= 3; ++j) {
-            if (const auto neighborhood = point + QPoint(i, j);
-                Search::Engine::isLegal(neighborhood)
-                && (*board)[neighborhood.x()][neighborhood.y()] == Empty) {
-                if (!moves.contains(neighborhood)) {
-                    moves.insert(neighborhood, {{0, 0, 0, 0}, {0, 0, 0, 0}});
-                }
-            }
-        }
-    }
-
-    constexpr std::array<int, 2> d = {-1, 1};
-    constexpr std::array<int, 4> dx = {1, 0, 1, 1};
-    constexpr std::array<int, 4> dy = {0, 1, 1, -1};
-    // 更新八個方向的四個延伸位置的點的分數
-    for (size_t i = 0; i < 2; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            for (int k = 1; k <= 4; ++k) {
-                if (const auto neighborhood = point + k * d[i] * QPoint{dx[j], dy[j]};
-                    moves.contains(neighborhood)) {
-                    auto &moveBlackScore = moves[neighborhood].first[j];
-                    auto &moveWhiteScore = moves[neighborhood].second[j];
-                    const auto [blackScore, whiteScore] = evaluator->evaluateMove(neighborhood, j);
-
-                    moveBlackScore = blackScore;
-                    moveWhiteScore = whiteScore;
-                }
-            }
-        }
-    }
-    // 移除落子位置
-    moves.remove(point);
+ 
+的低 11 位元，中心是第 5 位元。自由規則只用中間 9 位元。
+ 
+### 增量更新
+ 
+每個空格快取雙方四個方向的棋型、棋型組合編碼與組合類別。落一子只會改變那四條線上前後 4 格（其他規則 5 格）的棋型，而且只改變那條線的方向，所以每個鄰格只重算一個方向（兩種顏色各查一次表）。
+ 
+估值總和與「各組合類別的空格數」也一起增量維護。很多時候落子對某個鄰格其中一種顏色的棋型毫無影響，這時連組合編碼都不必重查；只對棋型真的改變的顏色，扣掉舊編碼的貢獻、加上新編碼的貢獻。
+ 
+悔棋不重算：落子時把每個即將被改變的格子原樣存進日誌（journal），連同落子前的估值總和與計數；悔棋時倒著拷貝回去即可。被佔據格子的快取在佔據期間不會被改動，清空時正好又是對的。格子陣列四周再加上 6 列棋盤外的填充格（永遠「非空」），更新迴圈就不必檢查邊界。這兩項讓節點數不變、每秒節點數從約 42 萬提高到 65 萬。
+ 
+### 候選範圍
+ 
+每顆棋子周圍 5×5 的方格加上八個方向距離 3 的點（共 32 格）列為候選，以計數器記錄每格附近有幾顆子。另外維護所有棋子外擴 3 格的矩形，掃描候選時只看這個矩形。衝四、成五的點離己方棋子最多 2 格，能做成活三的點最多 3 格，都在範圍內。
+ 
+### Zobrist hashing
+ 
+雙方每一格各有一個 64 位元亂數，加上一個「輪到誰」的亂數。亂數用固定種子的 splitmix64 產生，所以每個執行緒、每次執行都一致。規則與連續對局的無主子也各有亂數（自由規則的是 0），不同規則的局面不會在同形表裡混用。
+ 
+## 規則
+ 
+| `INFO rule` | 規則 | 勝利條件 |
+| --- | --- | --- |
+| 0 | 自由 | 五子或以上連線 |
+| 1 | 標準 | 剛好五子；長連不算 |
+| 4 | 連珠 | 黑棋剛好五子，且不能下長連、四四、三三；白棋五子以上 |
+| 8 | 自由 Caro | 六子以上，或兩端沒有都被棋子擋住的五子 |
+| 9 | Caro（Gomocup） | 剛好五子，且兩端沒有都被棋子擋住；棋盤邊緣不算擋 |
+ 
+規則數字加 2 是連續對局：裁判在 `BOARD` 裡標成 3 的子（已成五或禁手的子）不屬於任何一方，記在 `walls`，對雙方都是阻擋。這幾種規則的定義以 [Gomocup 裁判程式](https://github.com/Gomocup/GomocupJudge) 為準，CI 會在數千個隨機局面上逐點比對勝利點與禁手點。
+ 
+## 棋型
+ 
+### 單線棋型
+ 
+棋型描述「如果在這格放一顆子，這條線上會形成什麼」。自由規則下只需要看中心左右各 4 格，所以 2⁹ 種己方子 × 2⁹ 種阻擋的所有窗口都能事先算好，查表即得：
+ 
+| 棋型 | 意義 |
+| --- | --- |
+| `F5` | 成五（含長連） |
+| `F4` | 活四：之後有兩個不同的成五點 |
+| `B4` | 衝四：之後有一個成五點 |
+| `F3S` | 活三，而且有兩個以上的點能變活四 |
+| `F3` | 活三：有一個點能變活四 |
+| `B3` | 眠三：能變衝四 |
+| `F2B` / `F2A` / `F2` | 活二：分別有 4 個以上、3 個、1 到 2 個點能變活三 |
+| `B2` | 眠二 |
+| `F1` / `B1` | 能變活二／眠二 |
+| `Dead` | 這條線上不可能再連成五 |
+ 
+棋型以遞迴定義：放下一子之後，再看「多下一顆子能變成什麼」。能做出兩個以上成五點就是 `F4`，只能做出一個就是 `B4`；能做出活四就是活三，以此類推。建表時把窗口依己方子數由多到少排序，每個窗口需要的「多一顆子」的結果都已經先算好，整張表是一次動態規劃：
+ 
+```rust
+match () {
+    _ if wins >= 2 => Pattern::F4,
+    _ if wins == 1 => Pattern::B4,
+    _ if flex4 >= 2 => Pattern::F3S,
+    _ if flex4 == 1 => Pattern::F3,
+    _ if block4 > 0 => Pattern::B3,
+    _ if flex3 >= 4 => Pattern::F2B,
+    _ if flex3 == 3 => Pattern::F2A,
+    _ if flex3 > 0 => Pattern::F2,
+    _ if block3 > 0 => Pattern::B2,
+    _ if flex2 > 0 => Pattern::F1,
+    _ if block2 > 0 => Pattern::B1,
+    _ => Pattern::Dead,
 }
 ```
-
-## Search
-
-包含最重要的搜尋演算法以及搜尋所需的同形表，涉及到除了**Windows**之外的所有程式。
-
-### Transposition table
-
-同形表需要將局面hash，並儲存該局面的分數，當搜尋到相同局面時直接回傳紀錄的分數。同形表與**PVS**和**Forward Pruning**
-的交互作用下會導致搜尋的不穩定性，然而它能夠大幅提升搜尋速度，因此這樣的Trade-off是值得的。Hash方法採用**Zobrist hashing**
-，產生一個亂數代表開始局面，並對黑、白兩方的所有建立亂數表，用於表示黑子、白子落子位置。
-
-```C++
-TranspositionTable::TranspositionTable(const size_t &size)
-    : hashTable(QVarLengthArray<std::array<HashEntry, 8>>(size))
-    , mask(size - 1)
-    , checkSum(0)
-    , generation(0)
-{
-    std::random_device device;
-    std::default_random_engine engine(device());
-    std::uniform_int_distribution<unsigned long long> distribution;
-    // 建立雜湊表
-    for (size_t i = 0; i <= mask; ++i) {
-        hashTable[i].fill(HashEntry{0, HashEntry::Exact, {-1, -1}, 0, 0, MISS, Empty});
-    }
-    // 建立亂數表
-    for (size_t i = 0; i < 15; ++i) {
-        for (size_t j = 0; j < 15; ++j) {
-            blackRandomTable[i][j] = distribution(engine);
-            whiteRandomTable[i][j] = distribution(engine);
-        }
-    }
+ 
+測試會把整張表和直接遞迴的結果逐一比對。
+ 
+其他規則要多看一格：標準規則要知道五連旁邊是不是己方子（長連），Caro 還要分辨擋住五連兩端的是棋子還是棋盤邊緣。所以它們用 11 格窗口，中心以外 10 格各有四種狀態（空、己方、他方的子、棋盤外），共 2²⁰ 項，每種規則、每種顏色一張，用同樣的遞迴定義建表，只是「成五」的判斷依規則而不同。棋盤外在索引裡用「己方與阻擋兩個位元都設」表示，所以窗口仍然是一次位移。
+ 
+### 連珠禁手
+ 
+連珠黑棋的表多一個旗標：這條線本身就讓這手成為禁手，包括長連，以及同一條線上的兩個衝四（例如 `XXX_X_XXX` 中間落子，兩邊各有一個成五點；兩個成五點相距 5 格才是同一個活四）。組合時：
+ 
+1. 任何方向成五 → 成五，不是禁手。
+2. 有旗標，或衝四加活四共兩個以上 → 禁手（確定）。
+3. 兩個以上活三 → 三三候選。
+三三要兩個三都是「真的三」才算禁手：放下這顆子之後，沿著該方向走過相連的黑子、碰到的第一個空點，必須能形成活四，而且那一點本身不是禁手。這要遞迴檢查（`Board::is_forbidden`），只在需要時做：產生黑棋著法時排除禁手，黑棋被迫擋在禁手點上時直接判負（白棋可以藉此取勝），四四、長連則一律不產生。
+ 
+### 棋型組合
+ 
+一格四個方向的棋型組合成一個類別，依威脅程度排序：
+ 
+| 類別 | 條件 |
+| --- | --- |
+| `A` 成五 | 有 `F5` |
+| `B` 活四 | 有 `F4`，或兩個 `B4`（雙四） |
+| `C` 四三 | `B4` + 活三 |
+| `D` 衝四加 | `B4` + 眠三或活二 |
+| `E` 衝四 | `B4` |
+| `F` 雙三 | 兩個活三 |
+| `G` 活三加 | 活三 + 眠三或活二 |
+| `H` 活三 | 活三 |
+| `I` 眠三加 | 兩個眠三，或眠三 + 活二 |
+| `J` 雙活二 | 兩個活二 |
+| `K` 眠三 | 眠三 |
+| `L` 活二 | 活二 |
+| `X` 禁手 | 連珠黑棋的禁手（三三為候選） |
+ 
+四個方向的棋型與順序無關，13 種棋型取 4 個的重複組合共 1820 種，每種給一個組合編碼（pattern code）。估值與組合類別都以編碼查表。這套分類與 Rapfi 的命名相同。
+ 
+每種規則可以有自己的權重：`crates/engine/src/weights-規則.txt` 存在就用它，否則用自由規則的 `weights.txt`（由 build script 決定）。
+ 
+## 估值
+ 
+估值是線性的，好讓權重可以用棋譜擬合：
+ 
+- 每個空格依組合編碼查分數。表有兩張：開局表與後盤表，依盤上子數在前 40 手之間線性漸變（tapered evaluation，西洋棋引擎區分中盤與殘局的做法）。局面分數是「輪到的一方所有空格的分數」減「對方所有空格的分數」。
+- 威脅項：以 8 個位元表示雙方各自有沒有活四點、四三點、衝四點、活三點，共 256 種情況各一個分數，其中也包含輪到下的一方的先手價值。
+```rust
+pub fn evaluate(board: &Board) -> Value {
+    let us = board.side_to_move();
+    let them = us.opponent();
+    let early = board.pattern_value(us) - board.pattern_value(them);
+    let late = board.pattern_value_late(us) - board.pattern_value_late(them);
+    blend(early, late, board.ply()) + threat[threat_mask(board, us)]
 }
 ```
-
-同形表替換策略採用**Aging**技術，優先替換相同局面的Entry，再替換過老的Entry。
-
-```C++
-void TranspositionTable::insert(const unsigned long long &hashKey,
-                                const HashEntry::Type &type,
-                                const QPoint &move,
-                                const int &depth,
-                                const int &score,
-                                const Stone &stone)
-{
-    const auto index = hashKey & mask;
-    auto &entries = hashTable[index];
-    auto *replacement = &entries.front();
-
-    for (auto &entry : entries) {
-        if (entry.lock == hashKey && entry.stone == stone) {
-            replacement = &entry;
-
-            break;
-        }
-
-        if (entry.depth - (generation - entry.generation)
-            < replacement->depth - (generation - replacement->generation)) {
-            replacement = &entry;
-        }
+ 
+### Texel tuning
+ 
+`tengen-tune selfplay` 用固定節點數快速自我對弈，一路下到有人成五為止。`tengen-tune fit` 重播棋譜，只保留沒有立即戰術（輪到的一方沒有四三以上的點、對方沒有活四點，淺層搜尋也找不到必勝）的局面，然後調整權重，讓 `sigmoid(估值 / 200)` 盡量貼近該局面最後的勝負（均方誤差，以 Adam 做全批次梯度下降）。因為估值對權重是線性的，每個局面只要先抽出各組合編碼的數量差即可，不必重新搜尋。
+ 
+擬合的對象是分解模型：開局與後盤各 13 個單線棋型權重與 13 個組合類別加分，加上 256 個威脅項，再展開成兩張 1820 項的組合編碼表寫入 `weights.txt`。也可以讓每個組合編碼各自微調（`--per-code`），但在幾千盤的資料上，保留局面的預測誤差明顯更低，實戰卻變弱，是典型的過擬合，所以預設只擬合分解模型。
+ 
+## 著法生成
+ 
+產生著法之前先判斷局面的要求：
+ 
+1. 自己能成五：直接下。
+2. 對方有兩個以上成五點：必敗。
+3. 對方有一個成五點：只能擋那一點。
+4. 對方下一手能做出活四（盤面上有活三，或有雙四點）：只考慮自己的衝四（搶先手）和真正能防住的點。防守點的找法是把威脅點、以及沿著構成威脅的那幾條線前後 4 格內的空點逐一試下，下完之後對方不再有活四點的才算。這種情況不常出現，逐一驗證既精確又便宜；如果一個能防的點都沒有，也沒有衝四，就是必敗。
+5. 其他情況：所有候選點。
+連珠輪到黑棋時，以上每一步都排除禁手；如果唯一能擋成五的點是禁手，就是必敗。
+ 
+著法排序依序是同形表著法、殺手著法，再來是靜態分數加上歷史啟發分數。靜態分數查兩張以組合編碼為索引的表：落子方在這格的編碼（這手建立了什麼）與對方在這格的編碼（這手擋掉了什麼），和 Rapfi 的 P4SCORES 結構相同。
+ 
+這兩張表也是學出來的：`tengen-tune fit-policy` 在自我對弈棋譜的每個非強制局面上，對所有候選點的分數做 softmax，讓實際下的那一手機率最大（交叉熵）。參數是在預設分數之上，對雙方各 13 個單線棋型與 13 個組合類別的修正量；最強的幾種組合（四三、活四等）不調，因為自我對弈太早分出勝負時，這些致勝手出現得太少，會學到偏差。
+ 
+## 搜尋
+ 
+### 迭代加深與期望窗口
+ 
+從深度 1 開始逐層加深。深度 4 以後以上一層的分數為中心開 ±20 的窗口，失敗就加倍放寬。根節點的著法依上一層的結果排序。
+ 
+### 主要變例搜尋（PVS）
+ 
+第一個著法用完整窗口，其餘先用零窗口搜尋，分數落在窗口內才以完整窗口重搜：
+ 
+```rust
+if move_count == 1 {
+    v = -search::<PV>(-beta, -alpha, new_depth);
+} else {
+    v = -search::<NonPV>(-alpha - 1, -alpha, new_depth - reduction);
+    if v > alpha && reduction > 0 {
+        v = -search::<NonPV>(-alpha - 1, -alpha, new_depth);
     }
-
-    if (type != HashEntry::Exact && depth + 2 < replacement->depth) {
-        return;
-    }
-
-    replacement->lock = hashKey;
-    replacement->type = type;
-    replacement->move = move == QPoint{-1, -1} ? replacement->move : move;
-    replacement->generation = generation;
-    replacement->depth = depth;
-    replacement->score = score;
-    replacement->stone = stone;
-}
-```
-
-探測同形表時，需要entry深度大於等於搜尋深度才能使用，這是因為較淺的搜尋分數不可信，即使深度不足仍然可以提供著法，通過這樣的啟發能夠更快的搜尋到
-**PV-Path**，另外當探測到相同局面時，更新該entry的generation，這是基於**Temporal locality**。
-
-```C++
-int TranspositionTable::probe(const unsigned long long &hashKey,
-                              const int &alpha,
-                              const int &beta,
-                              const int &depth,
-                              const Stone &stone,
-                              QPoint &move)
-{
-    const auto index = hashKey & mask;
-    auto &entries = hashTable[index];
-
-    for (auto &[entryLock, entryType, entryMove, entryAge, entryDepth, entryScore, entryStone] :
-         entries) {
-        if (entryLock == hashKey && entryStone == stone) {
-            move = entryMove;
-
-            entryAge = generation;
-
-            bool mate = false;
-            int compensation = 0;
-
-            if (entryScore >= Max - 225) {
-                mate = true;
-                compensation = 1;
-            } else if (entryScore <= Min + 225) {
-                mate = true;
-                compensation = -1;
-            }
-
-            if (entryDepth >= depth || mate) {
-                switch (entryType) {
-                case HashEntry::Exact:
-                    return entryScore + compensation;
-                case HashEntry::LowerBound:
-                    if (entryScore >= beta) {
-                        return entryScore + compensation;
-                    }
-
-                    break;
-                case HashEntry::UpperBound:
-                    if (entryScore <= alpha) {
-                        return entryScore + compensation;
-                    }
-
-                    break;
-                }
-            }
-        }
-    }
-
-    return MISS;
-}
-```
-
-### Principal Variation Search
-
-一種基於**Alpha-Beta Pruning**的搜尋演算法，其假設第一個著法為**PV-Node**，因此該演算法需要**Move ordering**
-，這裡按照著法生成器給出的著法分數排序，該演算法對第二個之後的著法進行 **Null Window Search (Zero Window Search)** 驗證是否為
-**PV-Node**，當該著法是**PV-Node**時，重新進行完整的搜尋，在經過**Move ordering**後，一般來說**PV-node**
-不會是很後面的著法，只有在勢均力敵的情況下才有可能發生，基於棋型的**Evaluation**
-在雙方皆沒有優勢棋型時就是這樣的情形，然而類似圍棋的外勢，或許某一方已經占據極大優勢，這種處境就會導致搜尋演算法錯誤判斷局勢且搜尋效率較低，但設計出一個
-**Evaluation**能夠正確地評估這種情況是非常困難的，因此有些引擎會採用**NNUE**作為**Evaluation**。
-
-#### PVS Pseudocode
-
-```C++
-int pvs(alpha, beta, depth) {
-    if (depth <= 0) {
-        return evaluate(); // 這裡可以是Quiescence Search，一般來說會進行VCF搜尋，但會花費更多時間
-    }
-
-    moves = generate();
-    first move = moves.front();
-
-    doMove(first move);
-    // 完整的搜尋
-    score = -pvs(-beta, -alpha, depth - 1);
-
-    undoMove();
-
-    if (score > alpha) {
-        alpha = score;
-    }
-
-    for (move : Remaining moves)  {
-        doMove(move);
-        // NWS (ZWS)
-        score = -pvs(-alpha - 1, -alpha, depth - 1); 
-
-        undoMove(move);
-        // 確認是否為PV-Node
-        if (score > alpha && score < beta) {
-            doMove(move);
-            // 重新進行完整的搜尋
-            score = -pvs(-beta, -alpha, depth - 1);
-
-            undoMove();
-        }
-
-        if (score >= beta) {
-            return score; // Fail-Soft Beta-Cutoff.
-        }
-
-        if (score > alpha) {
-            alpha = score;
-        }
-   }
-
-   return score;
-}
-```
-
-那麼為什麼 **NWS (ZWS)** 能加速搜尋呢？這是因為在**Negamax+Alpha-Beta Pruning**中的 $\beta-Cutoff$， $\beta$
-代表當前的上界，是我方當前最高的分數，換個角度想也是敵方至少能夠得到的分數，這代表對方有一條著法路線的分數是
-$\beta$，當搜尋到的分數大於 $\beta$ 時，表示這個著法路線對我方太有利，對方可以選擇前面提到的著法路線，放棄這條對我方有利的著法路線，透過
-$\beta-Cutoff$ 可以剪去不需要的分枝，減少搜尋計算量，而 **NWS (ZWS)** 使用零窗口進行搜尋，能夠增加導致 $\beta-Cutoff$
-的機率，進而加速搜尋。
-
-如果能夠預先知道分數是否也能夠直接使用**NWS**呢？答案是不行的，**Branch and Bound**
-的bound必須建立在有已知解的前提下，因此就算已知無禁手規則下黑方必勝，使用勝利分數進行**NWS**只會讓所有路線都產生
-$\beta-Cutoff$，並沒辦法得到**PV-Path**。
-
-### Forward Pruning
-
-不像**Alpha-Beta Pruning**是安全的，**Forward Pruning**是有風險的，幸運的是有一些方法可以使風險降低，大多數的**Forward
-Pruning**是利用前面提到的 $\beta-Cutoff$，這類剪枝一般只用在**Cut-Node**，常見的**Forward Pruning**有**Null Move Pruning**, **Multi-Cut**, **Reverse Futility Pruning**。
-
-#### Null Move Pruning
-
-非常有效的一種**Forward Pruning**，讓對手多走一步，並進行較淺的搜尋，如果搜尋到的分數仍然大於 $\beta$
-則表示這條路線對於我方來說具有壓倒性優勢，對手同樣地會避開這條路線，因此繼續搜尋這條路線沒有意義，直接 $\beta-Cutoff$
-即可，注意不能連續使用**Null Move Pruning**。
-
-**Null Move Pruning**不能在以下兩種局面使用
-
-1. 我方正被將軍，套用在五子棋就是我方目前沒有直接勝利的著法且對方已有連四棋型。
-2. 迫移局面(Zugzwang)，五子棋不會有這種局面，因為五子棋走棋肯定是比不走棋好的。
-
-這個方法似乎很完美，然而進行更淺的搜尋會更容易受**Horizon effect**影響，因此搜尋過程中必須適當地延伸搜尋深度。
-
-##### Null Move Pruning Pseudocode
-
-```C++
-// R: Null Move Pruning Depth Reduction, 一般是2或3，也有Adaptive Null Move Pruning這樣的做法。
-
-if (nodeType == CutNode && !inCheck && nullOk) {
-    doNullMove(); // 交換落子方
-
-    score = -pvs(-beta, -beta + 1, depth - R - 1); // 實作中需傳遞nodeType
-
-    undoNullMove(); // 復原
-
-    if (score >= beta) {
-        return beta;
+    if PV && v > alpha && v < beta {
+        v = -search::<PV>(-beta, -alpha, new_depth);
     }
 }
 ```
+ 
+### 威脅空間靜態搜尋（VCF）
+ 
+深度用完時不直接回傳估值，而是進入只看衝四的靜態搜尋：
+ 
+- 輪到的一方如果要擋對方的成五點就擋，然後換對方繼續；
+- 否則可以「停手」取靜態估值，或下任一個衝四；
+- 對方面對衝四只能擋，擋完再換攻方。
+衝四是絕對先手，分支很少，所以可以一路算到底，連續衝四勝在深度 1 就看得到。若輪到的一方有活四點而對方沒有任何衝四，直接判定三手內勝。
+ 
+### 同形表
+ 
+所有執行緒共用一張無鎖同形表。每個項目是兩個 64 位元原子變數：打包好的資料，以及「局面 key XOR 資料」。讀取時兩者 XOR 回去必須等於 key，寫到一半被別的執行緒蓋掉的項目自然驗證失敗，所以完全不需要鎖。每 4 個項目組成一個 64 位元組的 bucket（剛好一條快取線），替換時保留同一局面中較深的結果，否則淘汰「深度 − 4 × 年齡」最小的項目。勝負分數以「距離此節點的手數」儲存，取出時再換算回距離根節點。
+ 
+### 剪枝與延伸
+ 
+| 技巧 | 條件 |
+| --- | --- |
+| Mate distance pruning | 已知更快的勝負時縮窗 |
+| 反向無益剪枝（reverse futility） | 非 PV、沒有被威脅、深度 ≤ 7，靜態估值減掉邊界仍 ≥ beta |
+| Razoring | 深度 ≤ 3、靜態估值遠低於 alpha 時，用 VCF 靜態搜尋確認 |
+| 內部迭代縮減（IIR） | 沒有同形表著法時深度減一 |
+| 後期著法剪枝（LMP） | 淺層的非戰術著法超過一定數量就不再看 |
+| 無益剪枝（futility） | 深度 ≤ 3 的非戰術著法，估值加上邊界仍 ≤ alpha |
+| 後期著法縮減（LMR） | 基本縮減 `0.6 + ln(深度)·ln(序號)`，cut node 多減，PV 與正在變好的局面少減，歷史分數高的少減 |
+| Fail-high reduction | 非 PV 的 cut node，靜態估值比 beta 高出 `20 × 深度` 以上時，非衝四的著法再少搜一層 |
+| 強制應手延伸 | 只有一個應手（擋成五）時不扣深度 |
+ 
+被威脅（對方有成五點或活四點）時不做任何前向剪枝。
+ 
+### Lazy SMP
+ 
+每個執行緒有自己的棋盤、歷史表與殺手著法，只共用同形表與停止旗標；奇數編號的輔助執行緒從下一層深度開始，讓各執行緒分散到不同深度。主執行緒負責回報與時間控制，結束時通知其他執行緒停止。
+ 
+### 時間控制
+ 
+依剩餘時間與剩餘空格估計還要下幾手，算出這一手的硬上限（不超過每手時限）。若整局時間足夠讓剩下每一手都用滿每手時限（例如只限每手時間），軟上限是硬上限的 90%；否則是 40%，把時間留給後面。每完成一層檢查軟上限，搜尋中每 1024 個節點檢查一次硬上限；被中斷的那一層若已找到比原本更好的著法，仍然採用。找到必勝或只剩一個合法著法時提早結束。
+ 
+原本不論哪種情況都用 40%，實際只用到每手時限的四分之一左右；改成 90% 後 **+60.0 ± 27.7 Elo**。
+ 
+## Piskvork 協定
+ 
+`pbrain-tengen` 支援 `START`、`BEGIN`、`TURN`、`BOARD`（含連續對局的第 3 種子）、`INFO`（含 `rule`）、`TAKEBACK`、`RESTART`、`ABOUT`、`END`、`SWAP2BOARD`，以及 Yixin 擴充的 `YXSTOP` 與 `INFO thread_num`。每完成一層搜尋就輸出 `MESSAGE`，內容包含深度、分數、節點數與預想手順。
+ 
+`SWAP2BOARD`：沒有子時，從天元附近的一組標準開局裡挑短搜尋認為最均勢的三子；有三或五顆子時，搜尋白棋這一手，白棋有利就下這一手，否則回 `SWAP` 改執黑。
+ 
+讀取指令的執行緒與搜尋分開：搜尋時收到 `END` 或 `YXSTOP` 會立即停止，其他指令排隊等搜尋結束再處理。
+ 
+## 網頁版
+ 
+`wasm` crate 把引擎包成純 C ABI 的 WebAssembly 模組，不依賴 wasm-bindgen。網頁透過兩個匯入函式提供時間（`tg_now`）與接收搜尋進度（`tg_info`），其餘都是 `tg_play`、`tg_think` 這類以整數溝通的函式。
+ 
+開新局時可以選規則；連珠輪到黑棋時，禁手點會標 ×，也不能下。
+ 
+模組在 Web Worker 裡執行，搜尋時不會卡住畫面。WebAssembly 的搜尋無法從外部中斷，所以在引擎思考時開新局，是直接終止並重建 Worker。
+ 
+### 多執行緒
+ 
+WebAssembly 的 `std::thread::spawn` 無法使用，所以多執行緒版本由網頁自己開執行緒：
+ 
+1. 以 `+atomics` 重新編譯標準函式庫（`-Zbuild-std`），並讓模組匯入一塊共享記憶體（`--import-memory --shared-memory`）。
+2. 主 Worker 建立共享記憶體並實例化模組，再為每個輔助執行緒向引擎要一塊堆疊與一塊執行緒區域儲存（TLS）的記憶體。
+3. 每個輔助 Worker 用同一個模組與同一塊記憶體建立自己的實例，先把 `__stack_pointer` 指到自己的堆疊、呼叫 `__wasm_init_tls`，然後呼叫 `tg_helper`，從此在引擎裡等待工作。
+4. 每次搜尋時，主執行緒把局面放進共享的工作槽並喚醒輔助執行緒；搜尋結束後等它們全部離開才回傳。之後就和原生版本的 Lazy SMP 一樣共用同形表。
+SharedArrayBuffer 只在跨來源隔離（COOP/COEP 標頭）的頁面可用，不支援時會改用單執行緒版本。
+ 
+## 測試與調參
+ 
+`tengen-arena` 讓兩個 brain 從隨機產生、經短搜尋確認均勢的開局對戰，每個開局交換先後各下一盤。兩盤一組的總分有 0、¼、½、¾、1 五種結果（pentanomial），以此計算 Elo 與序貫機率比檢定（SPRT）的對數概似比，達到邊界就停止：
+ 
+$$\mathrm{LLR} = N \cdot \frac{(s_1 - s_0)(2\bar{x} - s_0 - s_1)}{2\sigma^2}$$
+ 
+其中 $N$ 是組數，$s_0$、$s_1$ 是兩個假設的 Elo 對應的期望得分，$\bar{x}$、$\sigma^2$ 是每組得分的平均與變異數。GitHub Actions 的工作流程：
+ 
+| 工作流程 | 用途 |
+| --- | --- |
+| SPRT | 檢定程式修改，可選規則；也可以關掉提早停止，下滿指定局數取得不偏的 Elo 估計 |
+| Tune | 在八台機器上同時自我對弈（可選規則），擬合估值與著法排序，用 SPRT 檢定新權重，並把權重推到 `tune/<run id>` 分支 |
+| SPSA | 用自我對弈自動調整搜尋常數（剪枝邊界、LMR 公式等），做法同 Stockfish 的 Fishtest |
+| Versus Rapfi | 編譯 Rapfi，分別用它的 NNUE 和傳統估值跟 Tengen 對下固定盤數 |
+ 
+SPSA：每一步把每個參數隨機加減一個擾動量 c，讓兩個版本下一組（兩盤）棋，再往贏的那一邊移動 `a / c × 得分差 × 方向`；c 與 a 依步數遞減（c ∝ k^−0.101，a ∝ (A + k)^−0.602）。參數清單與範圍在 `tuning/spsa.txt`，調出來的值要再經 SPRT 才會成為預設值。這樣搜尋常數是為 Tengen 本身量出來的，不必照抄其他引擎。
+ 
+## 研究與實驗紀錄
+ 
+改進前先研究了頂尖引擎與調參的做法，再把每個想法做成分支，在 GitHub Actions 上與當時的 master 對下（每手 100 ms，交換先後的開局對，SPRT 邊界 [0, 10]）：
+ 
+- **Rapfi 原始碼**：估值同樣是組合編碼表加 2048 種威脅遮罩，但表是用大量棋譜擬合的；著法排序也是學出來的（P4SCORES），搜尋大量依賴排序：後期著法縮減的係數約是 0.9·ln(深度)·ln(序號)，再依排序分數加減，fail-high reduction 估計值約 50 Elo。
+- **西洋棋傳統引擎的調參經驗**（Ethereal、Texel 等）：資料量要到百萬局面等級，局面要是引擎自己會走到的，最好經搜尋化解戰術；權重依對局階段漸變（tapered evaluation）。
+- **診斷**：Tengen 只有約 61% 的 beta 截斷發生在第一個著法，代表排序有很大的進步空間。
 
-#### Multi-Cut
-
-對當前節點的前M個著法進行較淺的搜尋，如果有C個的著法的搜尋分數大於 $\beta$，則 $\beta-Cutoff$，只要參數設定適當，這會是一個很有效的剪枝方法。
-
-##### Multi-Cut Pseudocode
-
-```C++
-/*
-MC_C: Multi-Cut number of cutoffs.
-MC_M: Multi-Cut number of moves.
-MC_R: Multi-Cut depth reduction.
-*/
-if (nodeType == CutNode && depth > MC_R && moves.size() >= MC_M) {
-    c = 0;
-
-    for (m = 0; m < MC_M; ++m) {
-        doMove(moves[m]);
-
-        score = -pvs(-beta, -alpha, depth - MC_R - 1); // 實作中需傳遞nodeType
-
-        undoMove();
-
-        if (score >= beta) {
-            if (++c >= MC_C) {
-                return beta;
-            }
-        }
-    }
-}
-```
-
-#### Enhanced Forward Pruning
-
-前面提到的**Forward Pruning**都是在**Cut-Node**使用，這個方法對**PVS**做出一些修改，使得**Forward Pruning**也可以在**All-Node**使用。詳細可參閱原始論文。
-
-### Extensions
-
-對於對手已經有連四棋型且我方沒有直接勝利的著法時，需要延伸這個路線的搜尋，這是必要的，否則搜尋引擎的棋力會相當弱，原因是前面提到的
-**Horizon effect**。這個延伸方法並不能保證最終局面是quiescence，因為我方還有可能**VCT**或**VCF**，對方還有可能**VCT**
-，前者最糟就是錯過本來能贏的機會，這還能接受，然而後者就是最不希望出現的情況，想要解決後者必須進行**VCT**搜尋，但**VCT**
-搜尋相當耗時。
-
-## Windows
-
-主介面與遊戲介面的實現，主要負責渲染畫面。使用非同步方式進行搜尋避免主執行緒blocking。
-
-```C++
-future = QtConcurrent::run([this]() {
-    const auto stone = static_cast<const Stone>(-playerStone);
-
-    engine.move(engine.bestMove(stone), stone);
-
-    last = engine.lastMove();
-});
-```
-
-移動游標重新渲染提示框時，不使用update()或reprint()，這兩個函數會重新渲染整個畫面，重複且快速地移動游標將造成非常高的CPU占用率，正確用法如下。
-
-```C++
-repaint(int x, int y, int w, int h);
-update(int x, int y, int w, int h);
-```
-
-## Additional information
-
-**Rapfi** (https://github.com/dhbloo/rapfi) 是一個非常強大的開源引擎，有興趣的話可以從中學習。
+| 實驗 | Elo（95% 區間） | 局數 | 處理 |
+| --- | --- | --- | --- |
+| 估值改用 3,800 盤自我對弈擬合的分解模型 | +23.1 ± 15.4 | 1,474 | 採用 |
+| 估值逐編碼微調 | −23.9 ± 19.5 | 1,004 | 不採用（過擬合） |
+| 後期著法縮減加強：`0.5 + ln d·ln m / 1.4` | +76.6 ± 31.8 | 364 | 採用 |
+| 再加強：`0.6 + ln d·ln m` | +36.3 ± 20.0 | 788 | 採用 |
+| 再加強：`0.7 + 1.3·ln d·ln m` | +1.2 ± 7.2 | 5,892 | 不採用 |
+| 學出來的著法排序 | +39.9 ± 21.3 | 752 | 採用 |
+| 開局／後盤漸變估值 | +50.9 ± 23.9 | 584 | 採用 |
+| Fail-high reduction | +12.0 ± 9.3 | 3,642 | 採用 |
+| 依排序分數加大縮減 | −6.7 ± 12.5 | 1,700 | 不採用 |
+| 後期著法剪枝改為 `3 + d^1.3` | +1.0 ± 7.1 | 4,408 | 不採用 |
+| 反向無益剪枝不限深度 | +2.1 ± 6.1 | 7,720 | 不採用 |
+| 對四三威脅強制防守 | +2.1 ± 6.3 | 5,540 | 不採用 |
+| Singular extension | −0.6 ± 8.7 | 2,848 | 不採用 |
+| 估值與排序改用 40,000 盤自我對弈重新擬合 | +126.4 ± 43.0 | 198 | 採用 |
+ 
+SPRT 一達到邊界就停，停下時的 Elo 估計會偏高，而且各項改進的效果會互相重疊，所以上表的數字不能直接相加。把全部採用的改動合在一起，與 v2.0.0 不提早停止地對下 2,000 盤，結果是 **+105.3 ± 13.3 Elo**。
+ 
+最後用 40,000 盤下完的自我對弈（約 77 萬個局面）重新擬合估值與著法排序：驗證集誤差從 0.1777 降到 0.1498，排序的第一順位命中率從 29.9% 升到 35.8%。
+ 
+### 第二輪：與 Rapfi 對照
+ 
+Versus Rapfi 工作流程的結果（自由規則 15×15、每手 200 ms、單執行緒、交換先後）：
+ 
+| Tengen 版本 | 對 Rapfi 傳統估值 | 對 Rapfi NNUE |
+| --- | --- | --- |
+| 加入規則支援時（200 盤） | −424 ± 91 | −449 ± 99 |
+| 加速與時間運用之後（400 盤） | −368 ± 53 | −330 ± 48 |
+ 
+兩個發現：Rapfi 不開 NNUE 也只弱一點，差距主要在搜尋與傳統估值；同一局面每手 1 秒時，Rapfi 每秒約 71 萬節點、Tengen 約 36 萬（當時），而且 Tengen 只用了約四分之一的時間。逐局分析輸棋，一半是 Rapfi 以活三、衝四連續進攻成殺（M15–M21），Tengen 的主搜尋要 1 秒以上才看得到。
+ 
+| 實驗 | Elo（95% 區間） | 局數 | 處理 |
+| --- | --- | --- | --- |
+| 悔棋改用日誌還原、棋盤填充（純加速，節點數不變） | +66.6 ± 28.7 | 338 | 採用 |
+| 整局時間充足時用到每手時限的 90% | +60.0 ± 27.7 | 310 | 採用 |
+| LMR 重搜依結果加深或減淺 | −3.8 ± 10.4 | 2,280 | 不採用 |
+| 反制著法歷史（counter-move history） | −0.8 ± 8.7 | 2,216 | 不採用 |
+| 曾在 PV 上的局面少縮減 | +5.9 ± 7.2 | 4,000 | 未定（沒有達到邊界） |
+| 根節點威脅空間搜尋（VCT，每手 100 ms） | −34.9 ± 22.7 | 460 | 不採用（時間太短，見下） |
+| Caro 專用權重（40,000 盤） | −21.1 ± 17.9 | 972 | 不採用 |
+ 
+### 威脅空間搜尋（VCT）
+ 
+這是 Rapfi 沒有的方向：獨立的連續威脅搜尋，攻方只走衝四與活三，守方只考慮擋成五點、能消除所有活四點的點，以及自己的衝四（攻方擋完再繼續）。結果以局面雜湊快取，可以遞迴到攻方 12 手。它只證明必勝，不證明沒有必勝；在四種規則的隨機局面上，它宣稱的 258 個必勝全部經主搜尋驗證成立。
+ 
+上面那些 Rapfi 的殺局，VCT 在 17–52 ms 內就找到（主搜尋要 1 秒）。用法有兩處：搜尋前先找自己的連續威脅勝；選定著法後，檢查對手在這手之後有沒有連續威脅勝，有就換下一個候選。每手 100 ms 時這兩步佔掉的時間比換來的多（−34.9），每手 500 ms 的測試進行中；在主搜尋每個節點都試的版本，即使限制在幾百個節點，也讓速度掉到十分之一，不可行。
+ 
+## 參考資料
+ 
+- [Rapfi](https://github.com/dhbloo/rapfi)：棋型分類、組合編碼、估值與搜尋結構的主要參考。
+- L. V. Allis, *Searching for Solutions in Games and Artificial Intelligence*, 1994：威脅空間搜尋。
+- [GomocupJudge](https://github.com/Gomocup/GomocupJudge)：各規則勝負與連珠禁手的判定，CI 以它驗證。
+- Stockfish 的 [Fishtest](https://github.com/official-stockfish/fishtest)：SPSA 調參的做法。
+- Andrew Grant, *Evaluation & Tuning in Chess Engines*, 2020：以梯度下降調整線性估值與調參資料的產生方式。
+- Chess Programming Wiki：[Tapered Eval](https://www.chessprogramming.org/Tapered_Eval)、[Principal Variation Search](https://www.chessprogramming.org/Principal_Variation_Search)、[Lazy SMP](https://www.chessprogramming.org/Lazy_SMP)、[Texel's Tuning Method](https://www.chessprogramming.org/Texel%27s_Tuning_Method)、[Sequential Probability Ratio Test](https://www.chessprogramming.org/Sequential_Probability_Ratio_Test)。
+ 
